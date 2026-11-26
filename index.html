@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TikTok Live TTS</title>
+<style>
+  :root { --bg:#fff; --fg:#1a1a1a; --card:#f4f4f6; --muted:#666; --accent:#fe2c55; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#121212; --fg:#f2f2f2; --card:#1e1e22; --muted:#999; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); padding:20px; max-width:760px; margin-inline:auto; }
+  h1 { font-size:1.4rem; margin:0 0 16px; }
+  .card { background:var(--card); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+  .row:last-child { margin-bottom:0; }
+  input[type=text], select { flex:1; min-width:150px; padding:10px; border-radius:8px; border:1px solid #8884; background:var(--bg); color:var(--fg); font-size:1rem; }
+  button { padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:1rem; cursor:pointer; }
+  button.secondary { background:#8885; color:var(--fg); }
+  label { font-size:.9rem; color:var(--muted); display:flex; align-items:center; gap:6px; }
+  #status { color:var(--muted); font-size:.9rem; }
+  #log { max-height:380px; overflow-y:auto; }
+  .msg { padding:6px 0; border-bottom:1px solid #8883; }
+  .msg b { color:var(--accent); }
+  .msg.event { color:var(--muted); font-style:italic; }
+</style>
+</head>
+<body>
+<h1>TikTok Live TTS</h1>
+
+<div class="card">
+  <div class="row">
+    <input type="text" id="username" placeholder="TikTok username (must be LIVE)">
+    <button id="connectBtn">Connect</button>
+    <button id="stopBtn" class="secondary">Disconnect</button>
+  </div>
+  <div id="status">Not connected.</div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <select id="voice"></select>
+  </div>
+  <div class="row">
+    <label>Speed <input type="range" id="rate" min="0.6" max="2" step="0.1" value="1"></label>
+    <label>Volume <input type="range" id="volume" min="0" max="1" step="0.1" value="1"></label>
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="readName" checked> Say username</label>
+    <label><input type="checkbox" id="readJoins"> Announce joins</label>
+    <label><input type="checkbox" id="readGifts" checked> Announce gifts</label>
+  </div>
+  <div class="row">
+    <label>Skip comments longer than <input type="number" id="maxLen" value="200" style="width:70px"> chars</label>
+    <label>Max queue <input type="number" id="maxQueue" value="10" style="width:60px"></label>
+  </div>
+  <div class="row">
+    <button id="testBtn" class="secondary">Test voice</button>
+    <button id="clearBtn" class="secondary">Clear queue</button>
+  </div>
+</div>
+
+<div class="card" id="log"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+const $ = (id) => document.getElementById(id);
+const synth = window.speechSynthesis;
+let voices = [];
+const queue = [];
+let speaking = false;
+
+function loadVoices() {
+  voices = synth.getVoices();
+  $('voice').innerHTML = voices
+    .map((v, i) => `<option value="${i}">${v.name} (${v.lang})</option>`).join('');
+}
+loadVoices();
+synth.onvoiceschanged = loadVoices;
+
+function addLog(html, cls = '') {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  d.innerHTML = html;
+  const log = $('log');
+  log.appendChild(d);
+  while (log.children.length > 200) log.removeChild(log.firstChild);
+  log.scrollTop = log.scrollHeight;
+}
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// Strip emojis and links so the voice doesn't read them out
+function clean(text) {
+  return text
+    .replace(/https?:\/\/\S+/g, ' link ')
+    .replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function enqueue(text) {
+  if (!text) return;
+  if (queue.length >= Number($('maxQueue').value || 10)) queue.shift(); // drop oldest to stay near real-time
+  queue.push(text);
+  next();
+}
+
+function next() {
+  if (speaking || !queue.length) return;
+  const u = new SpeechSynthesisUtterance(queue.shift());
+  const v = voices[$('voice').value];
+  if (v) { u.voice = v; u.lang = v.lang; }
+  u.rate = Number($('rate').value);
+  u.volume = Number($('volume').value);
+  speaking = true;
+  u.onend = u.onerror = () => { speaking = false; next(); };
+  synth.speak(u);
+}
+
+socket.on('status', (s) => { $('status').textContent = s; });
+
+socket.on('comment', ({ user, text }) => {
+  const t = clean(text);
+  if (!t || t.length > Number($('maxLen').value)) return;
+  addLog(`<b>${esc(user)}:</b> ${esc(text)}`);
+  enqueue($('readName').checked ? `${user} says ${t}` : t);
+});
+socket.on('join', ({ user }) => {
+  if (!$('readJoins').checked) return;
+  addLog(`${esc(user)} joined`, 'event');
+  enqueue(`${user} joined`);
+});
+socket.on('gift', ({ user, gift, count }) => {
+  if (!$('readGifts').checked) return;
+  addLog(`${esc(user)} sent ${count}x ${esc(gift)}`, 'event');
+  enqueue(`${user} sent ${count} ${gift}`);
+});
+
+$('connectBtn').onclick = () => {
+  synth.speak(new SpeechSynthesisUtterance('')); // unlocks audio in the browser
+  socket.emit('connect-tiktok', $('username').value);
+};
+$('stopBtn').onclick = () => socket.emit('disconnect-tiktok');
+$('testBtn').onclick = () => enqueue('Testing, one two three. Your comments will sound like this.');
+$('clearBtn').onclick = () => { queue.length = 0; synth.cancel(); speaking = false; };
+$('username').addEventListener('keydown', e => { if (e.key === 'Enter') $('connectBtn').click(); });
+</script>
+</body>
+</html>
